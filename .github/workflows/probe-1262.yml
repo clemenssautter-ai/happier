@@ -1,0 +1,30 @@
+name: Probe 1262
+on:
+  push:
+    branches: ['probe/**']
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: without-fix, ref: 9d5b384928d2bea0530be91b7183124b2c8d9124, cmd: 'yarn workspace @happier-dev/cli vitest run --config vitest.config.ts src/daemon/connectedServices/refresh/ConnectedServiceRefreshCoordinator.test.ts' }
+          - { name: with-fix, ref: 76aa99fc345f1a7fdd6a4043392d54c8f1b6a25a, cmd: 'yarn workspace @happier-dev/cli vitest run --config vitest.config.ts src/daemon/connectedServices' }
+          - { name: typecheck, ref: 76aa99fc345f1a7fdd6a4043392d54c8f1b6a25a, cmd: 'yarn workspace @happier-dev/cli typecheck' }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HAPPIER_CLI_TEST_SKIP_BUILD: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version-file: .node-version }
+      - uses: ./.github/actions/enable-corepack-yarn
+      - uses: ./.github/actions/install-yarn-dependencies
+        env: { YARN_PRODUCTION: "false", npm_config_production: "false" }
+        with: { args: --frozen-lockfile --ignore-engines }
+      - run: ${{ matrix.cmd }}
