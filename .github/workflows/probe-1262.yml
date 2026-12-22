@@ -1,7 +1,6 @@
 name: Probe 1262
 on:
-  push:
-    branches: ['probe/**']
+  pull_request:
 permissions:
   contents: read
 jobs:
