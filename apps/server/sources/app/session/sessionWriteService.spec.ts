@@ -2663,6 +2663,10 @@ describe("sessionWriteService", () => {
                 didApply: true,
                 receipt: { decision: "applied", turnId: "turn-1" },
             });
+            // The turn history is unbounded; a mutation must not load it.
+            expect(currentTx.sessionTurn.findMany).toHaveBeenCalledWith({
+                where: { sessionId: "s1", turnId: { in: ["turn-1"] } },
+            });
             expect(currentTx.sessionTurnMutationReceipt.update).toHaveBeenCalledWith({
                 where: { sessionId_mutationId: { sessionId: "s1", mutationId: "exact-end-before-begin" } },
                 data: expect.objectContaining({ decision: "applied" }),
