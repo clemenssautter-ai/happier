@@ -1,19 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { sessionPendingRoutes } from "@/app/api/routes/session/pendingRoutes";
 import { registerPublicShareOwnerRoutes } from "@/app/api/routes/share/registerPublicShareOwnerRoutes";
 import { shareRoutes } from "@/app/api/routes/share/shareRoutes";
 import { createAuthenticatedTestApp } from "@/app/api/testkit/sqliteFastify";
-import { mutateSessionDraft } from "@/app/account/sessionDrafts/sessionDraftService";
+import { mutateSessionDraft, readSessionDraft, sessionDraftPhysicalKey } from "@/app/account/sessionDrafts/sessionDraftService";
 import { markAccountChanged } from "@/app/changes/markAccountChanged";
 
 import { createSessionPublisherPresence } from "@/app/presence/sessionPublisherPresence";
 import { deleteOwnedSession } from "@/app/session/delete/deleteOwnedSession";
 import { removeSessionCloudCopyInTx } from "@/app/session/delete/removeSessionCloudCopyInTx";
 import { materializeNextPendingMessageForCurrentPublisherInTx } from "@/app/session/pending/materializeNextPendingMessage";
-import { enqueuePendingMessage, readPendingCustodyDeliveryStatusesInTx } from "@/app/session/pending/pendingMessageService";
+import {
+    deletePendingMessage,
+    enqueuePendingMessage,
+    markPendingDeliveryHandled,
+    readPendingCustodyDeliveryStatusesInTx,
+    resolveAcceptedPendingDelivery,
+} from "@/app/session/pending/pendingMessageService";
 import { createSessionMessage } from "@/app/session/sessionWriteService";
 import { lockShareableSessionInTx } from "@/app/share/lockShareableSessionInTx";
 import { db, initDbPostgres } from "@/storage/db";
@@ -44,6 +50,10 @@ describe.skipIf(getDbProviderFromEnv(process.env, "postgres") !== "postgres")("P
     afterAll(async () => {
         await app?.close();
         await db.$disconnect();
+    });
+
+    afterEach(() => {
+        vi.unstubAllEnvs();
     });
 
     async function createAccountAndSession() {
@@ -836,5 +846,144 @@ describe.skipIf(getDbProviderFromEnv(process.env, "postgres") !== "postgres")("P
             release.resolve();
             await Promise.allSettled([downgrade, send]);
         }
+    });
+
+    /** Holds an Account row until every action waits for it, then commits a cursor advance under them. */
+    async function advanceCursorUnderWaitingWrites<T>(accountId: string, actions: ReadonlyArray<() => Promise<T>>): Promise<T[]> {
+        const rowHeld = latch();
+        const release = latch();
+        let holderPid: number | undefined;
+        const holder = inTx(async tx => {
+            const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+            holderPid = pid;
+            await tx.account.update({ where: { id: accountId }, data: { seq: { increment: 1 } } });
+            rowHeld.resolve();
+            await release.promise;
+        });
+        void holder.catch(() => undefined);
+        const running: Promise<T>[] = [];
+        try {
+            await Promise.race([rowHeld.promise, holder]);
+            for (const action of actions) {
+                const write = action();
+                void write.catch(() => undefined);
+                running.push(write);
+            }
+            await expect.poll(async () => {
+                const [{ count }] = await db.$queryRaw<{ count: bigint }[]>`
+                    WITH RECURSIVE waiting(pid) AS (
+                        SELECT pid FROM pg_stat_activity WHERE ${holderPid}::integer = ANY(pg_blocking_pids(pid))
+                        UNION
+                        SELECT activity.pid FROM pg_stat_activity activity JOIN waiting ON waiting.pid = ANY(pg_blocking_pids(activity.pid))
+                    )
+                    SELECT COUNT(*) AS count FROM waiting
+                `;
+                return Number(count);
+            }).toBe(actions.length);
+            release.resolve();
+            await holder;
+            return await Promise.all(running);
+        } finally {
+            release.resolve();
+            await Promise.allSettled([holder, ...running]);
+        }
+    }
+
+    it.each([
+        "accepted delivery", "handled delivery", "pending deletion", "draft save", "publisher disconnect",
+    ] as const)("commits %s after a concurrent Account cursor advance without a retry", async write => {
+        const { scope, binding, socket, publisher } = await createRegisteredPublisher();
+        const localId = randomUUID();
+        await expect(enqueuePendingMessage({
+            ...scope, localId, ciphertext: "user", messageRole: "user", requestedAction: { v: 1, kind: "enqueue" },
+            ...(write === "pending deletion" ? {} : { deliveryMode: "external_handoff" as const }),
+        })).resolves.toMatchObject({ ok: true, didWrite: true });
+        const { publisherGeneration } = await db.session.findUniqueOrThrow({ where: { id: scope.sessionId } });
+        const writes = {
+            "accepted delivery": () => resolveAcceptedPendingDelivery({
+                ...scope, localId, trustedPublisherFence: { ...binding, publisherGeneration },
+            }),
+            "handled delivery": () => markPendingDeliveryHandled({ ...scope, localId }),
+            "pending deletion": () => deletePendingMessage({ ...scope, localId }),
+            "draft save": () => mutateSessionDraft({
+                accountId: scope.actorUserId,
+                address: { kind: "session", sessionId: scope.sessionId },
+                expectedRevision: "absent",
+                content: { t: "encrypted", c: "draft" },
+            }),
+            "publisher disconnect": () => publisher.forgetDisconnectedPublisher({ socket }),
+        } satisfies Record<typeof write, () => Promise<unknown>>;
+
+        vi.stubEnv("HAPPIER_DB_TX_MAX_RETRIES", "0");
+        const [result] = await advanceCursorUnderWaitingWrites<unknown>(scope.actorUserId, [writes[write]]);
+
+        const delivered = write === "accepted delivery" || write === "handled delivery";
+        expect(result).toMatchObject(
+            write === "draft save" ? { status: "updated", record: { revision: 0 } }
+                : write === "publisher disconnect" ? { status: "applied" }
+                    : delivered ? { ok: true, didResolve: true, pendingCount: 0 } : { ok: true, pendingCount: 0 },
+        );
+        await expect(db.sessionMessage.count({ where: { sessionId: scope.sessionId, localId } })).resolves.toBe(delivered ? 1 : 0);
+    });
+
+    it("lets only one of two concurrent draft saves replace the same revision", async () => {
+        const { actorUserId: accountId, sessionId } = await createAccountAndSession();
+        const address = { kind: "session" as const, sessionId };
+        const save = (c: string, expectedRevision: "absent" | number) => mutateSessionDraft({
+            accountId, address, expectedRevision, content: { t: "encrypted", c },
+        });
+        for (const [expectedRevision, revision] of [["absent", 0], [0, 1]] as const) {
+            vi.stubEnv("HAPPIER_DB_TX_MAX_RETRIES", "0");
+            const results = await advanceCursorUnderWaitingWrites(accountId, [
+                () => save(`first-${revision}`, expectedRevision),
+                () => save(`second-${revision}`, expectedRevision),
+            ]);
+            expect(results.map(result => result.status).sort()).toEqual(["conflict", "updated"]);
+            const winner = results.find(result => result.status === "updated");
+            if (winner?.status !== "updated") throw new Error("Expected one draft save to win");
+            expect(winner.record.revision).toBe(revision);
+            await expect(readSessionDraft({ accountId, address })).resolves.toEqual({ status: "present", record: winner.record });
+        }
+    });
+
+    it("does not hold a revoked recipient's draft row while waiting for their Account", async () => {
+        const owner = await createAccountAndSession();
+        const recipient = await db.account.create({ data: { publicKey: randomUUID() } });
+        const share = await db.sessionShare.create({ data: {
+            sessionId: owner.sessionId, sharedByUserId: owner.actorUserId, sharedWithUserId: recipient.id, accessLevel: "edit",
+        } });
+        const address = { kind: "session" as const, sessionId: owner.sessionId };
+        await expect(mutateSessionDraft({
+            accountId: recipient.id, address, expectedRevision: "absent", content: { t: "encrypted", c: "draft" },
+        })).resolves.toMatchObject({ status: "updated" });
+        const key = sessionDraftPhysicalKey(address);
+
+        let revoke: Promise<{ statusCode: number }> | undefined;
+        try {
+            await inTx(async tx => {
+                const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+                await tx.$queryRaw`SELECT "id" FROM "Account" WHERE "id" = ${recipient.id} FOR NO KEY UPDATE`;
+                revoke = app.inject({
+                    method: "DELETE",
+                    url: `/v1/sessions/${owner.sessionId}/shares/${share.id}`,
+                    headers: { "x-test-user-id": owner.actorUserId },
+                }).then(result => result);
+                void revoke.catch(() => undefined);
+                await expect.poll(async () => {
+                    const [{ count }] = await db.$queryRaw<{ count: bigint }[]>`
+                        SELECT COUNT(*) AS count FROM pg_stat_activity WHERE ${pid}::integer = ANY(pg_blocking_pids(pid))
+                    `;
+                    return Number(count);
+                }).toBe(1);
+                // A draft save that already owns the Account needs this row next.
+                await expect(tx.$queryRaw<{ key: string }[]>`
+                    SELECT "key" FROM "UserKVStore" WHERE "accountId" = ${recipient.id} AND "key" = ${key} FOR UPDATE NOWAIT
+                `).resolves.toEqual([{ key }]);
+            });
+            await expect(revoke).resolves.toMatchObject({ statusCode: 200 });
+        } finally {
+            await Promise.allSettled([revoke]);
+        }
+        await expect(readSessionDraft({ accountId: recipient.id, address })).resolves.toEqual({ status: "absent" });
     });
 });
