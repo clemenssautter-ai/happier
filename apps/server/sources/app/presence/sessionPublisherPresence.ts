@@ -726,7 +726,7 @@ export function createSessionPublisherPresence(options: Readonly<{ now?: () => D
                 const registration = registrations.get(params.socket);
                 if (!registration) return { status: "unregistered" } as const;
                 if (closeResults.has(params.socket)) return { status: "closed" } as const;
-                return await inTx(async (tx) => {
+                return await inSessionWriteTx(registration.binding.sessionId, async (tx) => {
                     const session = await tx.session.findUnique({
                         where: { id: registration.binding.sessionId },
                         select: {
@@ -758,6 +758,9 @@ export function createSessionPublisherPresence(options: Readonly<{ now?: () => D
                         ? await markSessionParticipantsChanged({ tx, sessionId: registration.binding.sessionId })
                         : [];
                     return { ...activity, participantCursors };
+                }, {
+                    postgresIsolationLevel: "ReadCommitted",
+                    publisherMachine: registration.binding,
                 });
             } finally {
                 registrations.delete(params.socket);
