@@ -23,6 +23,7 @@ import {
 } from '@/app/kv/reservedAccountScopedKvRow';
 import { db } from '@/storage/db';
 import { afterTx, inTx, type Tx } from '@/storage/inTx';
+import { getActiveDbProvider } from '@/storage/prisma';
 import { sessionDraftContentMatchesAddress } from './sessionDraftAddressBinding';
 
 export type SessionDraftMutationServiceResult = SessionDraftMutateResponseV1
@@ -143,6 +144,16 @@ async function publishDraftMutationInTx(
     });
 }
 
+/**
+ * Draft writers take the owning Account row before the draft row. Session deletion and share
+ * revocation advance the same Account cursor before they commit, so holding the row keeps the
+ * access, mode and revision reads current and the revision check a real compare-and-swap.
+ */
+async function lockPostgresAccountForDraftWriteInTx(tx: Tx, accountId: string): Promise<void> {
+    if (getActiveDbProvider() !== 'postgres') return;
+    await tx.$queryRaw`SELECT "id" FROM "Account" WHERE "id" = ${accountId} FOR NO KEY UPDATE`;
+}
+
 export async function tombstoneSessionDraftForLifecycleInTx(
     tx: Tx,
     params: Readonly<{ accountId: string; sessionId: string }>,
@@ -157,6 +168,7 @@ export async function tombstoneSessionDraftForLifecycleInTx(
         select: { key: true, value: true, version: true, createdAt: true, updatedAt: true },
     });
     if (!current || current.value === null) return false;
+    await lockPostgresAccountForDraftWriteInTx(tx, params.accountId);
     const mutation = await mutateAccountScopedKvRowsInTx(tx, {
         accountId: params.accountId,
         mutations: [{ key, value: null, expectedVersion: current.version }],
@@ -207,6 +219,7 @@ export async function migrateNewSessionDraftsForAccountModeInTx(
         }
     }
     if (rows.length === 0) return { status: 'updated', records: [] };
+    await lockPostgresAccountForDraftWriteInTx(tx, params.accountId);
 
     const requireIncomingItem = (key: string): AccountEncryptionMigrateSessionDraftsDirective['items'][number] => {
         const item = incomingByKey.get(key);
@@ -320,6 +333,7 @@ export async function mutateSessionDraft(params: Readonly<{
     content: SessionDraftStoredContentEnvelopeV1 | null;
 }>): Promise<SessionDraftMutationServiceResult> {
     return await inTx(async (tx) => {
+        await lockPostgresAccountForDraftWriteInTx(tx, params.accountId);
         const mode = await resolveAddressMode(tx, params.accountId, params.address);
         if (!mode) return { status: 'sessionUnavailable' };
         if (!contentMatchesMode(params.content, mode)) return { status: 'invalidContentMode' };
@@ -343,5 +357,5 @@ export async function mutateSessionDraft(params: Readonly<{
         const record = mapRow(mutation.rows[0]!, params.address);
         await publishDraftMutationInTx(tx, { accountId: params.accountId, address: params.address, record });
         return { status: 'updated', record };
-    });
+    }, { postgresIsolationLevel: 'ReadCommitted' });
 }
