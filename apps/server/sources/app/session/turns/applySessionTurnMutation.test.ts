@@ -521,4 +521,63 @@ describe("applySessionTurnMutationToTurns", () => {
             lastRuntimeIssue: null,
         });
     });
+
+    it("decides the same from the mutated and latest turns as from the whole history", () => {
+        const statuses = ["in_progress", "completed", "cancelled", "failed"] as const;
+        const actions = [
+            "begin", "touch_active", "complete", "fail", "cancel", "end_session",
+            "attach_provider_turn_id", "append_transcript_anchors", "mark_rollback_eligible", "mark_rolled_back",
+        ] as const;
+        const issue = {
+            v: 1, scope: "primary_session", status: "failed", code: "provider_session_error", source: "provider_session_error",
+            provider: "codex", providerTurnId: "p", occurredAt: 100, sanitizedPreview: "x",
+        };
+        const makeTurn = (turnId: string, status: (typeof statuses)[number], startedAt: number) => ({
+            turnId, status, startedAt, updatedAt: startedAt + 5, provider: "codex", providerTurnId: "p",
+            ...(status === "in_progress" ? {} : { terminalAt: startedAt + 5 }),
+            ...(status === "failed" ? { lastRuntimeIssue: issue } : {}),
+            transcriptAnchors: { startUserMessageSeq: startedAt, endSeqInclusive: startedAt + 1 },
+        });
+        let applied = 0;
+        for (const action of actions) {
+            for (const latestStatus of statuses) {
+                for (const targetStatus of statuses) {
+                    for (const latest of ["latest", "target", "gone", null]) {
+                        for (const requested of ["target", "latest", "unknown", undefined]) {
+                            for (const observedAt of [50, 500]) {
+                                const history = [
+                                    makeTurn("old-1", "completed", 1),
+                                    makeTurn("target", targetStatus, 100),
+                                    makeTurn("old-2", "in_progress", 150),
+                                    makeTurn("latest", latestStatus, 200),
+                                    makeTurn("old-3", "failed", 300),
+                                ];
+                                const params = {
+                                    currentLatestTurnId: latest,
+                                    mutation: {
+                                        v: 1, sessionId: "s1", mutationId: "m1", action, observedAt,
+                                        provider: "codex", providerTurnId: "p",
+                                        ...(requested ? { turnId: requested } : {}),
+                                        ...(action === "fail" ? { issue } : {}),
+                                    },
+                                    appliedAt: 999,
+                                };
+                                const decide = (turns: typeof history) => {
+                                    const { turns: _turns, ...decision } = applySessionTurnMutationToTurns({
+                                        ...params, turns,
+                                    } as unknown as Parameters<typeof applySessionTurnMutationToTurns>[0]);
+                                    return decision;
+                                };
+                                const whole = decide(history);
+                                if (whole.apply) applied += 1;
+                                expect(decide(history.filter((turn) => turn.turnId === requested || turn.turnId === latest)))
+                                    .toEqual(whole);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expect(applied).toBeGreaterThan(100);
+    });
 });
